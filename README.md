@@ -170,7 +170,7 @@ echo -n "https://hooks.slack.com/your/webhook" | base64
 ## Project Structure
 
 ```
-d:\Kestra\
+d:\BizOps-Intelligence-Platform\
 ├── .env.example                     — Gemini API key template
 ├── docker-compose.yml               — Kestra + PostgreSQL
 ├── import_flows.ps1                 — Authenticated flow importer
