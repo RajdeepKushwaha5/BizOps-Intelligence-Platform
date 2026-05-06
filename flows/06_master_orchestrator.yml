@@ -1,0 +1,209 @@
+id: master_orchestrator
+namespace: bizops
+
+description: |
+  The top-level orchestrator for the entire BizOps Intelligence Platform.
+  Coordinates all sub-pipelines: health monitoring, data ingestion, analytics,
+  and reporting in the correct sequence with error handling and notifications.
+
+  Can be triggered manually via webhook or runs automatically at 5 AM daily
+  before the rest of the team starts their day.
+
+  FEATURES DEMONSTRATED:
+  - Webhook trigger + Schedule trigger (multiple triggers on one flow)
+  - Switch task (environment-aware: dev / staging / production)
+  - If/Else for optional phases (health check, analytics, dry-run gate)
+  - Sequential Subflow execution with wait:true
+  - Reusable notification_handler subflow for pipeline completion alert
+  - Full pipeline observability via structured logs
+
+labels:
+  team: platform
+  component: orchestrator
+  env: production
+
+triggers:
+  - id: daily_pipeline
+    type: io.kestra.plugin.core.trigger.Schedule
+    cron: "0 5 * * *"
+    disabled: true
+    inputs:
+      environment: "production"
+      run_health_check: true
+      run_analytics: true
+      dry_run: false
+
+  - id: manual_trigger
+    type: io.kestra.plugin.core.trigger.Webhook
+    key: "bizops-master-orchestrator-2024"
+
+inputs:
+  - id: environment
+    type: STRING
+    defaults: "production"
+    description: "Target environment: dev, staging, production"
+
+  - id: run_health_check
+    type: BOOLEAN
+    defaults: true
+    description: "Include the health monitoring phase"
+
+  - id: run_analytics
+    type: BOOLEAN
+    defaults: true
+    description: "Include the DuckDB analytics phase"
+
+  - id: dry_run
+    type: BOOLEAN
+    defaults: false
+    description: "Dry run: log planned actions only, skip subflow execution"
+
+tasks:
+  - id: orchestration_header
+    type: io.kestra.plugin.core.log.Log
+    message: |
+      ╔══════════════════════════════════════════════════════════╗
+           BizOps Intelligence Platform — Master Orchestrator
+      ╠══════════════════════════════════════════════════════════╣
+        Environment  : {{ inputs.environment }}
+        Execution ID : {{ execution.id }}
+        Started At   : {{ execution.startDate | date("yyyy-MM-dd HH:mm:ss") }}
+        Health Check : {{ inputs.run_health_check }}
+        Analytics    : {{ inputs.run_analytics }}
+        Dry Run      : {{ inputs.dry_run }}
+      ╚══════════════════════════════════════════════════════════╝
+
+  - id: environment_routing
+    type: io.kestra.plugin.core.flow.Switch
+    value: "{{ inputs.environment }}"
+    cases:
+      dev:
+        - id: dev_mode_log
+          type: io.kestra.plugin.core.log.Log
+          message: |
+            🛠  DEV MODE — Reduced volume, verbose logging, non-production endpoints.
+      staging:
+        - id: staging_mode_log
+          type: io.kestra.plugin.core.log.Log
+          message: |
+            🔄 STAGING MODE — Production-equivalent data. Alerts suppressed.
+      production:
+        - id: production_mode_log
+          type: io.kestra.plugin.core.log.Log
+          message: |
+            🚀 PRODUCTION MODE — Live data feeds. Stakeholder alerts active.
+    defaults:
+      - id: unknown_env_warn
+        type: io.kestra.plugin.core.log.Log
+        level: WARN
+        message: "⚠️ Unknown environment '{{ inputs.environment }}' — using production defaults."
+
+  - id: dry_run_gate
+    type: io.kestra.plugin.core.flow.If
+    condition: "{{ inputs.dry_run }}"
+    then:
+      - id: dry_run_notice
+        type: io.kestra.plugin.core.log.Log
+        level: WARN
+        message: |
+          🔍 DRY RUN MODE ACTIVE — No subflows will execute.
+          Planned pipeline:
+            PHASE 1  Health Monitor     → bizops.monitoring / health_monitor
+            PHASE 2  Data Ingestion     → bizops.ingestion / market_data_ingestion
+            PHASE 3  Analytics          → bizops.analytics / data_analytics
+            PHASE 4  Daily Report       → bizops.reporting / daily_report
+          Set dry_run=false to run for real.
+    else:
+      - id: phase_1_gate
+        type: io.kestra.plugin.core.flow.If
+        condition: "{{ inputs.run_health_check }}"
+        then:
+          - id: phase_1_log
+            type: io.kestra.plugin.core.log.Log
+            message: "▶ PHASE 1 — Service health checks starting..."
+          - id: run_health_monitor
+            type: io.kestra.plugin.core.flow.Subflow
+            namespace: bizops.monitoring
+            flowId: health_monitor
+            wait: true
+            transmitFailed: false
+            inputs:
+              environment: "{{ inputs.environment }}"
+
+      - id: phase_2_log
+        type: io.kestra.plugin.core.log.Log
+        message: "▶ PHASE 2 — Market data ingestion starting..."
+
+      - id: run_ingestion
+        type: io.kestra.plugin.core.flow.Subflow
+        namespace: bizops.ingestion
+        flowId: market_data_ingestion
+        wait: true
+        transmitFailed: true
+        inputs:
+          cities: "New York,London,Tokyo,Sydney"
+          crypto_symbols: "bitcoin,ethereum,solana"
+
+      - id: phase_3_gate
+        type: io.kestra.plugin.core.flow.If
+        condition: "{{ inputs.run_analytics }}"
+        then:
+          - id: phase_3_log
+            type: io.kestra.plugin.core.log.Log
+            message: "▶ PHASE 3 — DuckDB analytics engine starting..."
+          - id: run_analytics_flow
+            type: io.kestra.plugin.core.flow.Subflow
+            namespace: bizops.analytics
+            flowId: data_analytics
+            wait: true
+            transmitFailed: false
+
+      - id: phase_4_log
+        type: io.kestra.plugin.core.log.Log
+        message: "▶ PHASE 4 — Daily intelligence report starting..."
+
+      - id: run_daily_report
+        type: io.kestra.plugin.core.flow.Subflow
+        namespace: bizops.reporting
+        flowId: daily_report
+        wait: true
+        transmitFailed: false
+        inputs:
+          report_recipients:
+            - "cto@bizops.io"
+            - "ceo@bizops.io"
+            - "data-team@bizops.io"
+          report_format: "html"
+
+      - id: pipeline_success_notification
+        type: io.kestra.plugin.core.flow.Subflow
+        namespace: bizops.shared
+        flowId: notification_handler
+        wait: true
+        transmitFailed: false
+        inputs:
+          title: "BizOps Daily Pipeline Completed"
+          message: |
+            All pipeline phases completed successfully.
+            Environment : {{ inputs.environment }}
+            Execution ID: {{ execution.id }}
+            Phases Run  : Health Check, Data Ingestion, Analytics, Report Generation
+            Duration    : See Gantt chart in Kestra UI
+          severity: "INFO"
+          source_flow: "master_orchestrator"
+          channel: "log"
+
+  - id: orchestration_footer
+    type: io.kestra.plugin.core.log.Log
+    message: |
+      ╔══════════════════════════════════════════════════════════╗
+           Master Orchestrator — Pipeline Complete
+      ╠══════════════════════════════════════════════════════════╣
+        Execution ID : {{ execution.id }}
+        Environment  : {{ inputs.environment }}
+        Completed At : {{ now() | date("yyyy-MM-dd HH:mm:ss") }}
+        Dry Run      : {{ inputs.dry_run }}
+
+        Execution timeline → http://localhost:8080
+        Outputs & logs     → Executions > {{ execution.id }}
+      ╚══════════════════════════════════════════════════════════╝

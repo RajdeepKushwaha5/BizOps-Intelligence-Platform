@@ -1,0 +1,124 @@
+id: notification_handler
+namespace: bizops.shared
+
+description: |
+  Reusable notification subflow called by any BizOps pipeline flow.
+  Routes alerts to the correct channel based on severity level and type.
+  Supports: LOG (always), SLACK (if webhook configured), EMAIL (if configured).
+
+  FEATURES DEMONSTRATED:
+  - Subflow pattern (reusable across the platform)
+  - Switch task for multi-channel routing
+  - Input validation with defaults
+  - Flow-level outputs (notification metadata)
+  - Secrets usage for optional external channels
+
+labels:
+  team: platform
+  component: notifications
+  type: subflow
+
+inputs:
+  - id: message
+    type: STRING
+    description: "Notification message body"
+
+  - id: title
+    type: STRING
+    defaults: "BizOps Platform Alert"
+    description: "Notification title or subject"
+
+  - id: severity
+    type: STRING
+    defaults: "INFO"
+    description: "Severity level: INFO, WARNING, CRITICAL"
+
+  - id: source_flow
+    type: STRING
+    defaults: "unknown"
+    description: "Name of the flow that triggered this notification"
+
+  - id: channel
+    type: STRING
+    defaults: "log"
+    description: "Notification channel: log, slack, all"
+
+tasks:
+  - id: log_notification
+    type: io.kestra.plugin.core.log.Log
+    level: INFO
+    message: |
+      ============================================================
+      {{ inputs.title }}
+      ============================================================
+      Severity   : {{ inputs.severity }}
+      Source     : {{ inputs.source_flow }}
+      Channel    : {{ inputs.channel }}
+      Timestamp  : {{ execution.startDate | date("yyyy-MM-dd HH:mm:ss") }}
+      ------------------------------------------------------------
+      {{ inputs.message }}
+      ============================================================
+
+  - id: route_notification
+    type: io.kestra.plugin.core.flow.Switch
+    value: "{{ inputs.severity }}"
+    cases:
+      CRITICAL:
+        - id: critical_alert
+          type: io.kestra.plugin.core.log.Log
+          level: ERROR
+          message: |
+            🚨 CRITICAL ALERT from {{ inputs.source_flow }}
+            Action Required: {{ inputs.message }}
+      WARNING:
+        - id: warning_alert
+          type: io.kestra.plugin.core.log.Log
+          level: WARN
+          message: |
+            ⚠️ WARNING from {{ inputs.source_flow }}
+            Review Required: {{ inputs.message }}
+      INFO:
+        - id: info_notice
+          type: io.kestra.plugin.core.log.Log
+          message: |
+            ℹ️ INFO from {{ inputs.source_flow }}
+            {{ inputs.message }}
+    defaults:
+      - id: default_notice
+        type: io.kestra.plugin.core.log.Log
+        message: "📢 [{{ inputs.severity }}] {{ inputs.source_flow }}: {{ inputs.message }}"
+
+  - id: check_if_slack
+    type: io.kestra.plugin.core.flow.If
+    condition: "{{ inputs.channel == 'slack' or inputs.channel == 'all' }}"
+    then:
+      - id: slack_channel_note
+        type: io.kestra.plugin.core.log.Log
+        message: |
+          [SLACK] Would send to Slack webhook:
+          Title   : {{ inputs.title }}
+          Message : {{ inputs.message }}
+          Severity: {{ inputs.severity }}
+
+          To enable real Slack alerts, add the following task here:
+            type: io.kestra.plugin.notifications.slack.SlackIncomingWebhook
+            url: "{{ '{{' }} secret('SLACK_WEBHOOK_URL') {{ '}}' }}"
+
+  - id: finalize_notification
+    type: io.kestra.plugin.core.log.Log
+    message: |
+      ✔ Notification dispatched
+      ID        : {{ execution.id }}
+      Severity  : {{ inputs.severity }}
+      Source    : {{ inputs.source_flow }}
+
+outputs:
+  - id: notification_id
+    type: STRING
+    value: "{{ execution.id }}"
+  - id: dispatched_at
+    type: STRING
+    value: "{{ execution.startDate | date('yyyy-MM-dd HH:mm:ss') }}"
+  - id: severity
+    type: STRING
+    value: "{{ inputs.severity }}"

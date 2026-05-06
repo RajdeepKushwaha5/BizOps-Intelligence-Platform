@@ -1,0 +1,308 @@
+id: data_analytics
+namespace: bizops.analytics
+
+description: |
+  Runs after market_data_ingestion completes successfully.
+  Uses Python + DuckDB to perform in-memory analytics on live ingested data:
+  crypto market analysis, weather pattern scoring, order volume metrics,
+  and business health scoring across all dimensions.
+
+  FEATURES DEMONSTRATED:
+  - Flow trigger pattern (disabled for demo to avoid duplicate orchestrator runs)
+  - Python script with DuckDB in-memory analytics
+  - Multi-step data enrichment and scoring
+  - File outputs (CSV analytics report)
+  - Flow-level outputs consumed by downstream report generator
+
+labels:
+  team: data-engineering
+  component: analytics
+  env: production
+
+triggers:
+  - id: after_ingestion
+    type: io.kestra.plugin.core.trigger.Flow
+    disabled: true
+    conditions:
+      - type: io.kestra.plugin.core.condition.ExecutionFlowCondition
+        namespace: bizops.ingestion
+        flowId: market_data_ingestion
+      - type: io.kestra.plugin.core.condition.ExecutionStatusCondition
+        in:
+          - SUCCESS
+
+tasks:
+  - id: log_analytics_start
+    type: io.kestra.plugin.core.log.Log
+    message: |
+      ============================================================
+      BizOps Analytics Engine — Starting
+      Triggered by: market_data_ingestion (SUCCESS)
+      Execution ID: {{ execution.id }}
+      ============================================================
+
+  - id: fetch_fresh_data
+    type: io.kestra.plugin.core.flow.Parallel
+    tasks:
+      - id: get_crypto_data
+        type: io.kestra.plugin.scripts.python.Script
+        containerImage: python:3.11-slim
+        script: |
+          import json
+          import urllib.request
+
+          fallback = {
+              "data": [
+                  {"symbol": "BTC", "name": "Bitcoin", "price_usd": "93000", "percent_change_24h": "1.8", "market_cap_usd": "1820000000000", "volume24": "26000000000"},
+                  {"symbol": "ETH", "name": "Ethereum", "price_usd": "3200", "percent_change_24h": "0.9", "market_cap_usd": "386000000000", "volume24": "15000000000"},
+                  {"symbol": "SOL", "name": "Solana", "price_usd": "145", "percent_change_24h": "-0.6", "market_cap_usd": "71000000000", "volume24": "3800000000"},
+                  {"symbol": "ADA", "name": "Cardano", "price_usd": "0.72", "percent_change_24h": "0.3", "market_cap_usd": "25000000000", "volume24": "900000000"},
+                  {"symbol": "DOT", "name": "Polkadot", "price_usd": "6.1", "percent_change_24h": "-0.2", "market_cap_usd": "8700000000", "volume24": "420000000"},
+              ]
+          }
+
+          try:
+              req = urllib.request.Request(
+                  "https://api.coinlore.net/api/tickers/?start=0&limit=10",
+                  headers={"User-Agent": "Kestra BizOps demo"}
+              )
+              with urllib.request.urlopen(req, timeout=8) as response:
+                  payload = json.loads(response.read().decode("utf-8"))
+              if not payload.get("data"):
+                  payload = fallback
+          except Exception as exc:
+              print(f"Crypto API fallback used: {exc}")
+              payload = fallback
+
+          with open("crypto_raw.json", "w") as f:
+              json.dump(payload, f)
+        outputFiles:
+          - "crypto_raw.json"
+
+      - id: get_weather_data
+        type: io.kestra.plugin.core.http.Request
+        uri: "https://api.open-meteo.com/v1/forecast?latitude=40.71&longitude=-74.01&hourly=temperature_2m,precipitation_probability,wind_speed_10m&forecast_days=1&timezone=America%2FNew_York"
+        method: GET
+
+      - id: get_mock_orders
+        type: io.kestra.plugin.core.http.Request
+        uri: "https://jsonplaceholder.typicode.com/posts?_limit=100"
+        method: GET
+
+  - id: run_duckdb_analytics
+    type: io.kestra.plugin.scripts.python.Script
+    containerImage: python:3.11-slim
+    beforeCommands:
+      - pip install duckdb pandas kestra --quiet
+    inputFiles:
+      crypto_raw.json: "{{ outputs.get_crypto_data.outputFiles['crypto_raw.json'] }}"
+      weather_raw.json: "{{ outputs.get_weather_data.body }}"
+      orders_raw.json: "{{ outputs.get_mock_orders.body }}"
+    script: |
+      import json
+      import duckdb
+      import pandas as pd
+      from datetime import datetime
+      from kestra import Kestra
+
+      # ---- Load raw data ----
+      with open("crypto_raw.json") as f:
+          crypto_raw = json.load(f)
+      with open("weather_raw.json") as f:
+          weather_raw = json.load(f)
+      with open("orders_raw.json") as f:
+          orders_raw = json.load(f)
+
+      # ---- Build DataFrames ----
+      crypto_rows = []
+      coin_aliases = {
+          "btc": "bitcoin",
+          "eth": "ethereum",
+          "sol": "solana",
+          "ada": "cardano",
+          "dot": "polkadot",
+      }
+      tracked = {"bitcoin", "ethereum", "solana", "cardano", "polkadot"}
+      for metrics in crypto_raw.get("data", []):
+          coin = coin_aliases.get(metrics.get("symbol", "").lower(), metrics.get("name", "").lower())
+          if coin not in tracked:
+              continue
+          crypto_rows.append({
+              "coin": coin,
+              "price_usd": float(metrics.get("price_usd") or 0),
+              "change_24h": round(float(metrics.get("percent_change_24h") or 0), 4),
+              "market_cap": float(metrics.get("market_cap_usd") or 0),
+              "volume_24h": float(metrics.get("volume24") or 0)
+          })
+      df_crypto = pd.DataFrame(crypto_rows)
+
+      hourly = weather_raw.get("hourly", {})
+      temps = hourly.get("temperature_2m", [])
+      precip_probs = hourly.get("precipitation_probability", [])
+      winds = hourly.get("wind_speed_10m", [])
+      weather_rows = []
+      for i in range(min(24, len(temps))):
+          weather_rows.append({
+              "hour": i,
+              "temperature_c": temps[i] if i < len(temps) else None,
+              "precip_probability": precip_probs[i] if i < len(precip_probs) else None,
+              "wind_speed_kmh": winds[i] if i < len(winds) else None
+          })
+      df_weather = pd.DataFrame(weather_rows)
+
+      orders_rows = []
+      for o in orders_raw:
+          body_words = len(o.get("body", "").split())
+          title_words = len(o.get("title", "").split())
+          orders_rows.append({
+              "order_id": o["id"],
+              "user_id": o["userId"],
+              "title_length": title_words,
+              "body_length": body_words,
+              "complexity_score": body_words + title_words * 2
+          })
+      df_orders = pd.DataFrame(orders_rows)
+
+      # ---- DuckDB Analytics ----
+      con = duckdb.connect(":memory:")
+      con.register("crypto", df_crypto)
+      con.register("weather", df_weather)
+      con.register("orders", df_orders)
+
+      # Crypto analysis
+      crypto_analysis = con.execute("""
+          SELECT
+              COUNT(*) as total_coins,
+              ROUND(AVG(price_usd), 2) as avg_price,
+              MAX(price_usd) as highest_price,
+              MIN(price_usd) as lowest_price,
+              SUM(CASE WHEN change_24h > 0 THEN 1 ELSE 0 END) as coins_up,
+              SUM(CASE WHEN change_24h < 0 THEN 1 ELSE 0 END) as coins_down,
+              ROUND(AVG(change_24h), 4) as avg_change_24h,
+              ROUND(SUM(market_cap) / 1e9, 2) as total_market_cap_b
+          FROM crypto
+      """).fetchdf()
+
+      # Weather analysis
+      weather_analysis = con.execute("""
+          SELECT
+              ROUND(AVG(temperature_c), 1) as avg_temp_c,
+              ROUND(MAX(temperature_c), 1) as max_temp_c,
+              ROUND(MIN(temperature_c), 1) as min_temp_c,
+              ROUND(AVG(precip_probability), 1) as avg_precip_prob,
+              ROUND(AVG(wind_speed_kmh), 1) as avg_wind_kmh
+          FROM weather
+          WHERE temperature_c IS NOT NULL
+      """).fetchdf()
+
+      # Orders analysis
+      orders_analysis = con.execute("""
+          SELECT
+              COUNT(*) as total_orders,
+              COUNT(DISTINCT user_id) as unique_users,
+              ROUND(AVG(complexity_score), 1) as avg_complexity,
+              MAX(complexity_score) as max_complexity,
+              ROUND(AVG(body_length), 1) as avg_body_length
+          FROM orders
+      """).fetchdf()
+
+      # Business health score (0-100)
+      coins_up = int(crypto_analysis["coins_up"].iloc[0])
+      total_coins = int(crypto_analysis["total_coins"].iloc[0])
+      avg_change = float(crypto_analysis["avg_change_24h"].iloc[0])
+      avg_temp = float(weather_analysis["avg_temp_c"].iloc[0])
+      precip = float(weather_analysis["avg_precip_prob"].iloc[0])
+      order_vol = int(orders_analysis["total_orders"].iloc[0])
+
+      market_score = min(100, max(0, 50 + (coins_up / total_coins * 50) + avg_change))
+      weather_score = min(100, max(0, 100 - precip * 0.5 - max(0, abs(avg_temp - 20)) * 2))
+      ops_score = min(100, (order_vol / 100) * 100)
+      overall_score = round((market_score * 0.4 + weather_score * 0.2 + ops_score * 0.4), 1)
+
+      # Save CSV report
+      report = pd.DataFrame([{
+          "date": datetime.utcnow().strftime("%Y-%m-%d"),
+          "overall_health_score": overall_score,
+          "market_score": round(market_score, 1),
+          "weather_score": round(weather_score, 1),
+          "ops_score": round(ops_score, 1),
+          "total_coins_tracked": total_coins,
+          "coins_up_24h": coins_up,
+          "avg_crypto_change_pct": float(crypto_analysis["avg_change_24h"].iloc[0]),
+          "total_market_cap_b": float(crypto_analysis["total_market_cap_b"].iloc[0]),
+          "avg_temp_c": float(weather_analysis["avg_temp_c"].iloc[0]),
+          "avg_precip_probability": float(weather_analysis["avg_precip_prob"].iloc[0]),
+          "total_orders": order_vol,
+          "unique_users": int(orders_analysis["unique_users"].iloc[0])
+      }])
+      report.to_csv("analytics_report.csv", index=False)
+
+      print("=== DUCKDB ANALYTICS COMPLETE ===")
+      print(f"Business Health Score : {overall_score}/100")
+      print(f"Market Score          : {round(market_score, 1)}/100")
+      print(f"Weather Score         : {round(weather_score, 1)}/100")
+      print(f"Ops Score             : {round(ops_score, 1)}/100")
+      print(f"Coins tracked         : {total_coins}")
+      print(f"Orders processed      : {order_vol}")
+
+      Kestra.outputs({
+          "overall_health_score": str(overall_score),
+          "market_score": str(round(market_score, 1)),
+          "weather_score": str(round(weather_score, 1)),
+          "ops_score": str(round(ops_score, 1)),
+          "total_coins": str(total_coins),
+          "coins_up": str(coins_up),
+          "avg_temp_c": str(float(weather_analysis["avg_temp_c"].iloc[0])),
+          "total_orders": str(order_vol),
+          "report_date": datetime.utcnow().strftime("%Y-%m-%d")
+      })
+    outputFiles:
+      - "analytics_report.csv"
+
+  - id: score_evaluation
+    type: io.kestra.plugin.core.flow.If
+    condition: "{{ outputs.run_duckdb_analytics.vars.overall_health_score | number >= 70 }}"
+    then:
+      - id: score_good
+        type: io.kestra.plugin.core.log.Log
+        message: |
+          ✅ Business Health Score: {{ outputs.run_duckdb_analytics.vars.overall_health_score }}/100
+          Status: HEALTHY — All systems performing well.
+    else:
+      - id: score_warn
+        type: io.kestra.plugin.core.log.Log
+        level: WARN
+        message: |
+          ⚠️ Business Health Score: {{ outputs.run_duckdb_analytics.vars.overall_health_score }}/100
+          Status: NEEDS ATTENTION — One or more metrics below threshold.
+
+  - id: analytics_complete
+    type: io.kestra.plugin.core.log.Log
+    message: |
+      ============================================================
+      ANALYTICS COMPLETE — {{ execution.startDate | date("yyyy-MM-dd HH:mm:ss") }}
+      Overall Health : {{ outputs.run_duckdb_analytics.vars.overall_health_score }}/100
+      Market Score   : {{ outputs.run_duckdb_analytics.vars.market_score }}/100
+      Weather Score  : {{ outputs.run_duckdb_analytics.vars.weather_score }}/100
+      Ops Score      : {{ outputs.run_duckdb_analytics.vars.ops_score }}/100
+      Orders Tracked : {{ outputs.run_duckdb_analytics.vars.total_orders }}
+      Avg Temp (NYC) : {{ outputs.run_duckdb_analytics.vars.avg_temp_c }}°C
+      CSV Report     : analytics_report.csv
+      ============================================================
+
+outputs:
+  - id: overall_health_score
+    type: STRING
+    value: "{{ outputs.run_duckdb_analytics.vars.overall_health_score }}"
+  - id: market_score
+    type: STRING
+    value: "{{ outputs.run_duckdb_analytics.vars.market_score }}"
+  - id: total_orders
+    type: STRING
+    value: "{{ outputs.run_duckdb_analytics.vars.total_orders }}"
+  - id: report_date
+    type: STRING
+    value: "{{ outputs.run_duckdb_analytics.vars.report_date }}"
+  - id: analytics_csv
+    type: STRING
+    value: "{{ outputs.run_duckdb_analytics.outputFiles['analytics_report.csv'] }}"

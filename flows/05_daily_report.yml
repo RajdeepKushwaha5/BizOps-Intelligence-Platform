@@ -1,0 +1,357 @@
+id: daily_report
+namespace: bizops.reporting
+
+description: |
+  Generates a full executive intelligence report every morning at 8 AM.
+  Fetches fresh data, runs analytics, generates an HTML report, and notifies
+  stakeholders. Demonstrates the full orchestration lifecycle end-to-end.
+
+  FEATURES DEMONSTRATED:
+  - Schedule trigger (daily 8 AM)
+  - Subflow composition (calls notification_handler)
+  - Python-generated HTML report with embedded data
+  - ForEach to distribute report to multiple recipients
+  - Conditional logic based on business health score
+  - Flow outputs for tracking
+
+labels:
+  team: business-intelligence
+  component: reporting
+  env: production
+
+triggers:
+  - id: morning_report
+    type: io.kestra.plugin.core.trigger.Schedule
+    cron: "0 8 * * *"
+    disabled: true
+
+inputs:
+  - id: report_recipients
+    type: ARRAY
+    itemType: STRING
+    defaults:
+      - "cto@bizops.io"
+      - "ceo@bizops.io"
+      - "data-team@bizops.io"
+    description: "List of report recipients"
+
+  - id: report_format
+    type: STRING
+    defaults: "html"
+    description: "Report format: html or markdown"
+
+tasks:
+  - id: pipeline_start
+    type: io.kestra.plugin.core.log.Log
+    message: |
+      ============================================================
+      Daily Intelligence Report — {{ execution.startDate | date("yyyy-MM-dd") }}
+      Recipients: {{ inputs.report_recipients | join(', ') }}
+      Format    : {{ inputs.report_format }}
+      ============================================================
+
+  - id: ingest_fresh_data
+    type: io.kestra.plugin.core.flow.Parallel
+    tasks:
+      - id: live_crypto
+        type: io.kestra.plugin.scripts.python.Script
+        containerImage: python:3.11-slim
+        script: |
+          import json
+          import urllib.request
+
+          fallback = {
+              "data": [
+                  {"symbol": "BTC", "name": "Bitcoin", "price_usd": "93000", "percent_change_24h": "1.8", "market_cap_usd": "1820000000000"},
+                  {"symbol": "ETH", "name": "Ethereum", "price_usd": "3200", "percent_change_24h": "0.9", "market_cap_usd": "386000000000"},
+                  {"symbol": "SOL", "name": "Solana", "price_usd": "145", "percent_change_24h": "-0.6", "market_cap_usd": "71000000000"},
+              ]
+          }
+
+          try:
+              req = urllib.request.Request(
+                  "https://api.coinlore.net/api/tickers/?start=0&limit=10",
+                  headers={"User-Agent": "Kestra BizOps demo"}
+              )
+              with urllib.request.urlopen(req, timeout=8) as response:
+                  payload = json.loads(response.read().decode("utf-8"))
+              if not payload.get("data"):
+                  payload = fallback
+          except Exception as exc:
+              print(f"Crypto API fallback used: {exc}")
+              payload = fallback
+
+          with open("crypto.json", "w") as f:
+              json.dump(payload, f)
+        outputFiles:
+          - "crypto.json"
+
+      - id: live_weather
+        type: io.kestra.plugin.core.http.Request
+        uri: "https://api.open-meteo.com/v1/forecast?latitude=40.71&longitude=-74.01&current=temperature_2m,wind_speed_10m,precipitation&daily=temperature_2m_max,temperature_2m_min,precipitation_sum&timezone=America%2FNew_York&forecast_days=5"
+        method: GET
+
+      - id: live_orders
+        type: io.kestra.plugin.core.http.Request
+        uri: "https://jsonplaceholder.typicode.com/posts?_limit=50"
+        method: GET
+
+      - id: live_users
+        type: io.kestra.plugin.core.http.Request
+        uri: "https://jsonplaceholder.typicode.com/users"
+        method: GET
+
+  - id: generate_report
+    type: io.kestra.plugin.scripts.python.Script
+    containerImage: python:3.11-slim
+    beforeCommands:
+      - pip install kestra --quiet
+    inputFiles:
+      crypto.json: "{{ outputs.live_crypto.outputFiles['crypto.json'] }}"
+      weather.json: "{{ outputs.live_weather.body }}"
+      orders.json: "{{ outputs.live_orders.body }}"
+      users.json: "{{ outputs.live_users.body }}"
+    script: |
+      import json
+      from datetime import datetime
+      from kestra import Kestra
+
+      with open("crypto.json") as f:
+          crypto_raw = json.load(f)
+      with open("weather.json") as f:
+          weather = json.load(f)
+      with open("orders.json") as f:
+          orders = json.load(f)
+      with open("users.json") as f:
+          users = json.load(f)
+
+      report_date = datetime.utcnow().strftime("%B %d, %Y")
+      now = datetime.utcnow().strftime("%Y-%m-%d %H:%M UTC")
+
+      # Crypto metrics
+      coin_aliases = {
+          "btc": "bitcoin",
+          "eth": "ethereum",
+          "sol": "solana",
+          "ada": "cardano",
+          "dot": "polkadot",
+      }
+      tracked = {"bitcoin", "ethereum", "solana", "cardano", "polkadot"}
+      crypto = {}
+      for item in crypto_raw.get("data", []):
+          key = coin_aliases.get(item.get("symbol", "").lower(), item.get("name", "").lower())
+          if key not in tracked:
+              continue
+          crypto[key] = {
+              "usd": float(item.get("price_usd") or 0),
+              "usd_24h_change": float(item.get("percent_change_24h") or 0),
+              "usd_market_cap": float(item.get("market_cap_usd") or 0),
+          }
+
+      coins_up = sum(1 for c in crypto.values() if c.get("usd_24h_change", 0) > 0)
+      coins_total = max(len(crypto), 1)
+      btc_price = crypto.get("bitcoin", {}).get("usd", 0)
+      eth_price = crypto.get("ethereum", {}).get("usd", 0)
+      btc_change = round(crypto.get("bitcoin", {}).get("usd_24h_change", 0), 2)
+
+      # Weather metrics
+      curr_temp = weather.get("current", {}).get("temperature_2m", "N/A")
+      daily = weather.get("daily", {})
+      forecast_max = daily.get("temperature_2m_max", [])[:3]
+      forecast_min = daily.get("temperature_2m_min", [])[:3]
+      precip = daily.get("precipitation_sum", [])[:3]
+
+      # Operations metrics
+      total_orders = len(orders)
+      user_count = len(users)
+      avg_body_len = round(sum(len(o.get("body","").split()) for o in orders) / max(total_orders, 1), 1)
+
+      # Health score
+      market_score = min(100, max(0, 50 + (coins_up / coins_total * 50) + btc_change * 0.5))
+      ops_score = min(100, (total_orders / 50) * 100)
+      health = round((market_score * 0.6 + ops_score * 0.4), 1)
+      health_label = "EXCELLENT" if health >= 80 else "GOOD" if health >= 60 else "FAIR" if health >= 40 else "POOR"
+      health_color = "#22c55e" if health >= 80 else "#f59e0b" if health >= 60 else "#f97316" if health >= 40 else "#ef4444"
+
+      # Forecast table rows
+      forecast_rows = ""
+      days = ["Today", "Tomorrow", "Day 3"]
+      for i, day in enumerate(days):
+          if i < len(forecast_max):
+              forecast_rows += f"<tr><td>{day}</td><td>{forecast_max[i]}°C</td><td>{forecast_min[i]}°C</td><td>{precip[i] if i < len(precip) else 0}mm</td></tr>"
+
+      # Crypto rows
+      crypto_rows = ""
+      for coin, data in crypto.items():
+          chg = round(data.get("usd_24h_change", 0), 2)
+          arrow = "▲" if chg > 0 else "▼"
+          color = "#22c55e" if chg > 0 else "#ef4444"
+          cap = round(data.get("usd_market_cap", 0) / 1e9, 1)
+          crypto_rows += f"<tr><td style='text-transform:capitalize'>{coin}</td><td>${data.get('usd',0):,}</td><td style='color:{color}'>{arrow} {abs(chg)}%</td><td>${cap}B</td></tr>"
+
+      html_report = """<!DOCTYPE html>
+      <html><head>
+      <meta charset="UTF-8">
+      <style>
+        body { font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif; background:#0f172a; color:#e2e8f0; margin:0; padding:24px; }
+        .container { max-width:900px; margin:0 auto; }
+        h1 { color:#7c3aed; border-bottom:2px solid #7c3aed; padding-bottom:8px; }
+        h2 { color:#a78bfa; margin-top:32px; }
+        .score-card { background:#1e293b; border-radius:12px; padding:24px; text-align:center; margin:24px 0; border:2px solid __HEALTH_COLOR__; }
+        .score-number { font-size:72px; font-weight:900; color:__HEALTH_COLOR__; line-height:1; }
+        .score-label { font-size:24px; color:__HEALTH_COLOR__; font-weight:700; margin-top:8px; }
+        .metrics-grid { display:grid; grid-template-columns:repeat(3, 1fr); gap:16px; margin:24px 0; }
+        .metric { background:#1e293b; border-radius:8px; padding:16px; text-align:center; }
+        .metric-value { font-size:28px; font-weight:700; color:#7c3aed; }
+        .metric-label { font-size:12px; color:#94a3b8; margin-top:4px; text-transform:uppercase; letter-spacing:1px; }
+        table { width:100%; border-collapse:collapse; background:#1e293b; border-radius:8px; overflow:hidden; }
+        th { background:#312e81; padding:12px; text-align:left; font-size:12px; text-transform:uppercase; letter-spacing:1px; color:#a5b4fc; }
+        td { padding:12px; border-bottom:1px solid #334155; font-size:14px; }
+        .footer { margin-top:40px; padding-top:16px; border-top:1px solid #334155; color:#64748b; font-size:12px; text-align:center; }
+        .badge { display:inline-block; padding:4px 10px; border-radius:20px; font-size:11px; font-weight:600; background:__HEALTH_COLOR__22; color:__HEALTH_COLOR__; border:1px solid __HEALTH_COLOR__; }
+      </style>
+      </head><body>
+      <div class="container">
+        <h1>📊 BizOps Intelligence Report</h1>
+        <p style="color:#94a3b8">__REPORT_DATE__ · Generated at __NOW__ · <span class="badge">__HEALTH_LABEL__</span></p>
+
+        <div class="score-card">
+          <div style="color:#94a3b8;font-size:14px;text-transform:uppercase;letter-spacing:2px">Business Health Score</div>
+          <div class="score-number">__HEALTH__</div>
+          <div class="score-label">__HEALTH_LABEL__</div>
+          <div style="color:#64748b;font-size:13px;margin-top:8px">Market __MARKET_SCORE__/100 · Operations __OPS_SCORE__/100</div>
+        </div>
+
+        <div class="metrics-grid">
+          <div class="metric"><div class="metric-value">$__BTC_PRICE__</div><div class="metric-label">Bitcoin Price</div></div>
+          <div class="metric"><div class="metric-value">$__ETH_PRICE__</div><div class="metric-label">Ethereum Price</div></div>
+          <div class="metric"><div class="metric-value">__BTC_CHANGE__%</div><div class="metric-label">BTC 24h Change</div></div>
+          <div class="metric"><div class="metric-value">__COINS_UP__/__COINS_TOTAL__</div><div class="metric-label">Coins Up 24h</div></div>
+          <div class="metric"><div class="metric-value">__CURRENT_TEMP__°C</div><div class="metric-label">NYC Temperature</div></div>
+          <div class="metric"><div class="metric-value">__TOTAL_ORDERS__</div><div class="metric-label">Orders Today</div></div>
+        </div>
+
+        <h2>💰 Crypto Market Overview</h2>
+        <table>
+          <tr><th>Asset</th><th>Price (USD)</th><th>24h Change</th><th>Market Cap</th></tr>
+          __CRYPTO_ROWS__
+        </table>
+
+        <h2>🌤 5-Day Weather Forecast (NYC)</h2>
+        <table>
+          <tr><th>Day</th><th>High</th><th>Low</th><th>Precipitation</th></tr>
+          __FORECAST_ROWS__
+        </table>
+
+        <h2>📦 Operations Summary</h2>
+        <div class="metrics-grid" style="grid-template-columns:repeat(3,1fr)">
+          <div class="metric"><div class="metric-value">__TOTAL_ORDERS__</div><div class="metric-label">Total Orders</div></div>
+          <div class="metric"><div class="metric-value">__USER_COUNT__</div><div class="metric-label">Active Users</div></div>
+          <div class="metric"><div class="metric-value">__AVG_BODY_LEN__</div><div class="metric-label">Avg Order Complexity</div></div>
+        </div>
+
+        <div class="footer">
+          Generated by BizOps Intelligence Platform · Powered by Kestra Orchestration<br>
+          Execution ID: Auto-generated · Flow: bizops.reporting/daily_report
+        </div>
+      </div>
+      </body></html>"""
+
+      replacements = {
+          "__HEALTH_COLOR__": health_color,
+          "__REPORT_DATE__": report_date,
+          "__NOW__": now,
+          "__HEALTH_LABEL__": health_label,
+          "__HEALTH__": str(health),
+          "__MARKET_SCORE__": str(round(market_score, 1)),
+          "__OPS_SCORE__": str(round(ops_score, 1)),
+          "__BTC_PRICE__": f"{btc_price:,.0f}",
+          "__ETH_PRICE__": f"{eth_price:,.0f}",
+          "__BTC_CHANGE__": f"{btc_change:+}",
+          "__COINS_UP__": str(coins_up),
+          "__COINS_TOTAL__": str(coins_total),
+          "__CURRENT_TEMP__": str(curr_temp),
+          "__TOTAL_ORDERS__": str(total_orders),
+          "__USER_COUNT__": str(user_count),
+          "__AVG_BODY_LEN__": str(avg_body_len),
+          "__CRYPTO_ROWS__": crypto_rows,
+          "__FORECAST_ROWS__": forecast_rows,
+      }
+      for key, value in replacements.items():
+          html_report = html_report.replace(key, value)
+
+      with open("daily_report.html", "w") as f:
+          f.write(html_report)
+
+      print(f"Report generated: {report_date}")
+      print(f"Health Score: {health}/100 — {health_label}")
+      print(f"BTC: ${btc_price:,} ({btc_change:+}%)")
+
+      Kestra.outputs({
+          "health_score": str(health),
+          "health_label": health_label,
+          "btc_price": str(btc_price),
+          "btc_change": str(btc_change),
+          "total_orders": str(total_orders),
+          "report_date": report_date
+      })
+    outputFiles:
+      - "daily_report.html"
+
+  - id: distribute_report
+    type: io.kestra.plugin.core.flow.ForEach
+    values: "{{ inputs.report_recipients }}"
+    tasks:
+      - id: log_distribution
+        type: io.kestra.plugin.core.log.Log
+        message: |
+          📧 Report dispatched to: {{ taskrun.value }}
+          Date        : {{ outputs.generate_report.vars.report_date }}
+          Health Score: {{ outputs.generate_report.vars.health_score }}/100
+          BTC Price   : ${{ outputs.generate_report.vars.btc_price }}
+
+  - id: notify_completion
+    type: io.kestra.plugin.core.flow.Subflow
+    namespace: bizops.shared
+    flowId: notification_handler
+    wait: true
+    transmitFailed: false
+    inputs:
+      title: "Daily Intelligence Report Ready"
+      message: |
+        The daily BizOps intelligence report has been generated and distributed.
+        Date         : {{ outputs.generate_report.vars.report_date }}
+        Health Score : {{ outputs.generate_report.vars.health_score }}/100 ({{ outputs.generate_report.vars.health_label }})
+        Bitcoin Price: ${{ outputs.generate_report.vars.btc_price }} ({{ outputs.generate_report.vars.btc_change }}% 24h)
+        Orders Today : {{ outputs.generate_report.vars.total_orders }}
+        Recipients   : {{ inputs.report_recipients | join(', ') }}
+      severity: "INFO"
+      source_flow: "daily_report"
+      channel: "log"
+
+  - id: final_log
+    type: io.kestra.plugin.core.log.Log
+    message: |
+      ============================================================
+      DAILY REPORT COMPLETE
+      Health Score : {{ outputs.generate_report.vars.health_score }}/100 — {{ outputs.generate_report.vars.health_label }}
+      BTC Price    : ${{ outputs.generate_report.vars.btc_price }}
+      BTC Change   : {{ outputs.generate_report.vars.btc_change }}%
+      Orders       : {{ outputs.generate_report.vars.total_orders }}
+      Distributed  : {{ inputs.report_recipients | length }} recipients
+      HTML Report  : Available in Kestra Outputs tab
+      ============================================================
+
+outputs:
+  - id: health_score
+    type: STRING
+    value: "{{ outputs.generate_report.vars.health_score }}"
+  - id: health_label
+    type: STRING
+    value: "{{ outputs.generate_report.vars.health_label }}"
+  - id: report_html
+    type: STRING
+    value: "{{ outputs.generate_report.outputFiles['daily_report.html'] }}"
+  - id: report_date
+    type: STRING
+    value: "{{ outputs.generate_report.vars.report_date }}"

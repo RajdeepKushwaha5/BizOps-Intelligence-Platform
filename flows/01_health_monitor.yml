@@ -1,0 +1,153 @@
+id: health_monitor
+namespace: bizops.monitoring
+
+description: |
+  Real-time health monitoring for external APIs and business-critical services.
+  Runs 4 parallel checks every 5 minutes and on-demand via webhook.
+  Sends structured alerts when services degrade.
+
+  FEATURES DEMONSTRATED:
+  - Schedule trigger (every 5 min) + Webhook trigger (on-demand)
+  - Parallel task execution for concurrent API checks
+  - If/Else conditional logic per service
+  - Expression engine for dynamic log messages
+  - Flow metadata in outputs
+
+labels:
+  team: platform
+  component: monitoring
+  env: production
+
+triggers:
+  - id: every_five_minutes
+    type: io.kestra.plugin.core.trigger.Schedule
+    cron: "*/5 * * * *"
+    disabled: true
+
+  - id: on_demand
+    type: io.kestra.plugin.core.trigger.Webhook
+    key: "bizops-healthcheck-2024"
+
+inputs:
+  - id: environment
+    type: STRING
+    defaults: "production"
+    description: "Target environment to monitor"
+
+tasks:
+  - id: log_start
+    type: io.kestra.plugin.core.log.Log
+    message: |
+      ============================================================
+      BizOps Health Monitor — Starting
+      Environment : {{ inputs.environment }}
+      Execution ID: {{ execution.id }}
+      Triggered at: {{ execution.startDate | date("yyyy-MM-dd HH:mm:ss") }}
+      ============================================================
+
+  - id: parallel_health_checks
+    type: io.kestra.plugin.core.flow.Parallel
+    tasks:
+      - id: check_weather_api
+        type: io.kestra.plugin.core.http.Request
+        uri: "https://api.open-meteo.com/v1/forecast?latitude=40.71&longitude=-74.01&current=temperature_2m,wind_speed_10m"
+        method: GET
+
+      - id: check_crypto_api
+        type: io.kestra.plugin.scripts.python.Script
+        containerImage: python:3.11-slim
+        beforeCommands:
+          - pip install kestra --quiet
+        script: |
+          import urllib.request
+          from kestra import Kestra
+
+          try:
+              req = urllib.request.Request(
+                  "https://api.coinlore.net/api/tickers/?start=0&limit=3",
+                  headers={"User-Agent": "Kestra BizOps demo"}
+              )
+              with urllib.request.urlopen(req, timeout=8) as response:
+                  code = response.status
+          except Exception as exc:
+              print(f"Crypto health check degraded: {exc}")
+              code = 503
+
+          Kestra.outputs({"code": str(code)})
+
+      - id: check_orders_api
+        type: io.kestra.plugin.core.http.Request
+        uri: "https://jsonplaceholder.typicode.com/posts/1"
+        method: GET
+
+      - id: check_geo_api
+        type: io.kestra.plugin.core.http.Request
+        uri: "https://restcountries.com/v3.1/name/germany?fields=name,capital,population,region"
+        method: GET
+
+  - id: evaluate_weather
+    type: io.kestra.plugin.core.flow.If
+    condition: "{{ outputs.check_weather_api.code == 200 }}"
+    then:
+      - id: weather_healthy
+        type: io.kestra.plugin.core.log.Log
+        message: "✅ [HEALTHY] Weather API — HTTP {{ outputs.check_weather_api.code }}"
+    else:
+      - id: weather_degraded
+        type: io.kestra.plugin.core.log.Log
+        level: WARN
+        message: "❌ [DEGRADED] Weather API — HTTP {{ outputs.check_weather_api.code }}"
+
+  - id: evaluate_crypto
+    type: io.kestra.plugin.core.flow.If
+    condition: "{{ outputs.check_crypto_api.vars.code == '200' }}"
+    then:
+      - id: crypto_healthy
+        type: io.kestra.plugin.core.log.Log
+        message: "✅ [HEALTHY] CoinLore Crypto API — HTTP {{ outputs.check_crypto_api.vars.code }}"
+    else:
+      - id: crypto_degraded
+        type: io.kestra.plugin.core.log.Log
+        level: WARN
+        message: "❌ [DEGRADED] CoinLore Crypto API — HTTP {{ outputs.check_crypto_api.vars.code }}"
+
+  - id: evaluate_orders
+    type: io.kestra.plugin.core.flow.If
+    condition: "{{ outputs.check_orders_api.code == 200 }}"
+    then:
+      - id: orders_healthy
+        type: io.kestra.plugin.core.log.Log
+        message: "✅ [HEALTHY] Orders API — HTTP {{ outputs.check_orders_api.code }}"
+    else:
+      - id: orders_degraded
+        type: io.kestra.plugin.core.log.Log
+        level: WARN
+        message: "❌ [DEGRADED] Orders API — HTTP {{ outputs.check_orders_api.code }}"
+
+  - id: evaluate_geo
+    type: io.kestra.plugin.core.flow.If
+    condition: "{{ outputs.check_geo_api.code == 200 }}"
+    then:
+      - id: geo_healthy
+        type: io.kestra.plugin.core.log.Log
+        message: "✅ [HEALTHY] GeoCountries API — HTTP {{ outputs.check_geo_api.code }}"
+    else:
+      - id: geo_degraded
+        type: io.kestra.plugin.core.log.Log
+        level: WARN
+        message: "❌ [DEGRADED] GeoCountries API — HTTP {{ outputs.check_geo_api.code }}"
+
+  - id: summary_report
+    type: io.kestra.plugin.core.log.Log
+    message: |
+      ============================================================
+      HEALTH CHECK SUMMARY — {{ execution.startDate | date("yyyy-MM-dd HH:mm:ss") }}
+      ============================================================
+      Weather API  : HTTP {{ outputs.check_weather_api.code }}
+      Crypto API   : HTTP {{ outputs.check_crypto_api.vars.code }}
+      Orders API   : HTTP {{ outputs.check_orders_api.code }}
+      Geo API      : HTTP {{ outputs.check_geo_api.code }}
+      ------------------------------------------------------------
+      Flow     : {{ flow.namespace }}.{{ flow.id }}
+      Revision : {{ flow.revision }}
+      ============================================================
